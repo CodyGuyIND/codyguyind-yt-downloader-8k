@@ -57,3 +57,22 @@ AV1 Video Extension" bolta tha. Ab app codec-aware hai:
   selected quality ka codec dikhati hai; quality badalte hi update hoti hai.
 - Purani AV1 file chalani ho to Microsoft Store se free "AV1 Video Extension"
   install karo, ya file VLC me kholo.
+
+## Android APK
+Page: `docs/apk.html` — **YOUTUBE 4K MP4 MP3 DOWNLOADER**.
+APK: `RAW-8K-YouTube-Downloader.apk` (debug-signed, personal use).
+Pure-Java InnerTube engine (yt-dlp ka Linux binary Android par nahi chalta — glibc vs bionic; Gradle/Chaquopy build is VM par daemon-kill ki wajah se nahi ho paya, manual aapt2 pipeline use hua); share-intent receiver
+(YouTube Share → app), thumbnail/title resolve, progress/speed/ETA,
+saves to `Downloads/RAW8K`.
+Android has no ffmpeg, so no merging: sound ke saath best combined MP4
+(usually 360p, sometimes 720p) or best Audio M4A; 1080p/4K/8K is
+video-only (labelled in UI). MP3 conversion needs ffmpeg, so Android
+audio is M4A. Full merge + MP3 = Windows version.
+Source: `android-apk/` (rebuild: `android-apk/build.sh`). Kuch videos par bot-check/signature ki wajah se formats nahi mil sakte — Windows yt-dlp version zyada reliable hai.
+
+## iOS
+Page: `docs/ios.html`. No IPA possible without Mac + Apple Developer
+account, and App Store does not approve YouTube downloaders — iOS
+version is a PWA (Safari → Share → Add to Home Screen). yt-dlp cannot
+run in a browser, so direct download on iPhone is not possible from
+the page; use Windows/Android version.

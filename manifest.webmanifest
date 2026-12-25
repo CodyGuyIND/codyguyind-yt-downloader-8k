@@ -1,0 +1,9 @@
+{
+  "name": "RAW 8K YOUTUBE DOWNLOADER",
+  "short_name": "RAW 8K YT",
+  "start_url": "docs/ios.html",
+  "display": "standalone",
+  "background_color": "#0a0e1e",
+  "theme_color": "#0a0e1e",
+  "icons": []
+}
