@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d %~dp0
-title CODYGUYIND YT DOWNLOADER 8K
+title RAW 8K YOUTUBE DOWNLOADER
 
 rem --- find Python (python, then py launcher) ---
 set "PY="

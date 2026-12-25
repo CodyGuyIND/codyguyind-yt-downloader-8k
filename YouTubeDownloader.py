@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CODYGUYIND YT DOWNLOADER 8K - Windows, yt-dlp powered.
+"""RAW 8K YOUTUBE DOWNLOADER - Windows, yt-dlp powered.
 Only download videos you own or have rights to.
 """
 import os, sys, threading, subprocess, time, math, urllib.request, io
@@ -8,7 +8,7 @@ from urllib.parse import urlparse, parse_qs
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
-APP = "CODYGUYIND YT DOWNLOADER 8K"
+APP = "RAW 8K YOUTUBE DOWNLOADER"
 BG, PANEL, PANEL2 = "#050b14", "#081626", "#0a1e33"
 CYAN, CYAN2, RED, RED2 = "#35d6f5", "#8beaff", "#ff2e4d", "#ff7a8a"
 TEXT, MUTED, GREEN = "#e6f7ff", "#7fb6c9", "#39e07a"
@@ -94,7 +94,7 @@ def _download_ytdlp_exe():
     tmp = YTDLP_EXE + ".part"
     _log(f"Downloading standalone yt-dlp from {url} -> {YTDLP_EXE}")
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "CODYGUYIND-YT-DOWNLOADER-8K"})
+        req = urllib.request.Request(url, headers={"User-Agent": "RAW-8K-YOUTUBE-DOWNLOADER"})
         with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
             shutil.copyfileobj(r, f, length=1024 * 256)
         if os.path.getsize(tmp) < 1_000_000:
