@@ -20,3 +20,17 @@ Frameless window — custom UI minimise/maximise/close buttons in header, no Win
 4. **DOWNLOAD MP4** ya **DOWNLOAD MP3** dabao. Circular ring %, speed, ETA, thread matrix live dikhta hai.
 5. **PAUSE** toggle, **OPEN FOLDER** se save folder choose/open karo.
 6. Voice + popup: start par "Downloading started", complete par "Completed" / "Downloading completed".
+
+## yt-dlp install fix / troubleshooting
+Agar `yt-dlp install failed` aaye to ab app khud ye sab try karta hai, isi order me:
+1. Python module `yt_dlp` already installed hai to wahi use hota hai.
+2. App folder me `yt-dlp.exe` hai to wahi use hota hai.
+3. pip ke kai tareeke: `python -m pip install --user -U yt-dlp`, bina `--user`, `ensurepip` se pip bootstrap karke retry, PATH wala `pip`.
+4. Sab fail ho to official standalone **yt-dlp.exe** (github.com/yt-dlp/yt-dlp/releases) app folder me download karke usi se download hota hai — pip ki zaroorat hi nahi.
+
+Har attempt ka asli error popup me dikhta hai aur poora output **`yt-dlp-install.log`** (app folder) me save hota hai.
+Manual fix: Command Prompt me `python -m pip install --user -U yt-dlp`, ya yt-dlp.exe download karke app folder me rakh do.
+Check karne ke liye: `python YouTubeDownloader.py --check-ytdlp`
+
+**ffmpeg:** 1080p+ video+audio merge aur MP3 conversion ke liye ffmpeg chahiye.
+Install: `winget install Gyan.FFmpeg` (phir app restart), ya ffmpeg.org se download karke PATH me add karo. `.bat` launcher ffmpeg na mile to ye note dikhata hai.

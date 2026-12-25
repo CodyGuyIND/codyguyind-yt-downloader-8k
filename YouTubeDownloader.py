@@ -3,6 +3,7 @@
 Only download videos you own or have rights to.
 """
 import os, sys, threading, subprocess, time, math, urllib.request, io
+import json, re, shutil, importlib
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
@@ -14,17 +15,180 @@ VIDEO_Q = [("8K UHD (4320p) [MAX]", 4320), ("4K UHD (2160p) @ 60 FPS [HDR]", 216
            ("1440p QHD @ 60 FPS", 1440), ("1080p FHD @ 60 FPS", 1080), ("720p HD @ 60 FPS", 720)]
 AUDIO_Q = [("320 KBPS [HI-FI STUDIO]", "320"), ("256 KBPS [OPTIMAL]", "256"), ("128 KBPS [COMPACT]", "128")]
 
-def ensure_ytdlp():
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.path.join(APP_DIR, "yt-dlp-install.log")
+YTDLP_EXE_NAME = "yt-dlp.exe" if sys.platform.startswith("win") else "yt-dlp"
+YTDLP_EXE = os.path.join(APP_DIR, YTDLP_EXE_NAME)
+# Official standalone builds (no Python/pip needed at all):
+YTDLP_EXE_URLS = {
+    "win32": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+    "darwin": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos",
+    "linux": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
+}
+YTDLP_MODE = None          # "module" | "exe" | None
+YTDLP_EXE_PATH = None
+YTDLP_LAST_ERROR = ""      # real error text, shown in the popup (not a generic line)
+_ensure_lock = threading.Lock()
+
+def _log(msg):
     try:
+        with open(LOG_FILE, "a", encoding="utf-8", errors="replace") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
+
+def _no_window():
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
+
+def _run_capture(cmd, timeout=600):
+    """Run cmd, capture combined output, log it, return (returncode, output)."""
+    _log("$ " + " ".join(str(c) for c in cmd))
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True, errors="replace", timeout=timeout,
+                           creationflags=_no_window())
+        out = (p.stdout or "").strip()
+        _log(f"exit={p.returncode}\n{out[-4000:]}")
+        return p.returncode, out
+    except Exception as e:
+        _log(f"FAILED to run: {e!r}")
+        return -1, str(e)
+
+def _import_ytdlp():
+    try:
+        importlib.invalidate_caches()
         import yt_dlp  # noqa
-        return True
-    except ImportError:
-        try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "--user", "-q", "yt-dlp"])
-            import yt_dlp  # noqa
+        return yt_dlp
+    except Exception as e:
+        _log(f"import yt_dlp failed: {e!r}")
+        return None
+
+def _exe_works(path):
+    if not path or not os.path.isfile(path):
+        return False
+    rc, out = _run_capture([path, "--version"], timeout=60)
+    return rc == 0 and bool(out)
+
+def _python_candidates():
+    """pythonw.exe cannot always drive pip well; prefer its python.exe sibling."""
+    cands = []
+    exe = sys.executable or ""
+    if exe:
+        base = os.path.basename(exe).lower()
+        if base.startswith("pythonw"):
+            sib = os.path.join(os.path.dirname(exe), "python.exe")
+            if os.path.isfile(sib):
+                cands.append(sib)
+        cands.append(exe)
+    for name in ("py", "python", "python3"):
+        p = shutil.which(name)
+        if p and p not in cands:
+            cands.append(p)
+    return cands
+
+def _download_ytdlp_exe():
+    """Last resort that needs no pip: official yt-dlp standalone into app folder."""
+    url = YTDLP_EXE_URLS.get("win32" if sys.platform.startswith("win")
+                             else "darwin" if sys.platform == "darwin" else "linux")
+    tmp = YTDLP_EXE + ".part"
+    _log(f"Downloading standalone yt-dlp from {url} -> {YTDLP_EXE}")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "CODYGUYIND-YT-DOWNLOADER-8K"})
+        with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f, length=1024 * 256)
+        if os.path.getsize(tmp) < 1_000_000:
+            raise RuntimeError(f"downloaded file too small ({os.path.getsize(tmp)} bytes)")
+        os.replace(tmp, YTDLP_EXE)
+        if not sys.platform.startswith("win"):
+            os.chmod(YTDLP_EXE, 0o755)
+        if _exe_works(YTDLP_EXE):
+            _log("Standalone yt-dlp OK")
             return True
+        raise RuntimeError("downloaded yt-dlp did not run (--version failed)")
+    except Exception as e:
+        _log(f"Standalone yt-dlp download failed: {e!r}")
+        try:
+            os.remove(tmp)
         except Exception:
-            return False
+            pass
+        return False
+
+def ensure_ytdlp():
+    """Make yt-dlp usable: module -> local exe -> pip (several ways) -> exe download.
+    Every attempt's real output goes to yt-dlp-install.log next to the app."""
+    global YTDLP_MODE, YTDLP_EXE_PATH, YTDLP_LAST_ERROR
+    if YTDLP_MODE:
+        return True
+    with _ensure_lock:
+        if YTDLP_MODE:
+            return True
+        errors = []
+        # 1) Already installed as a Python module?
+        if _import_ytdlp():
+            YTDLP_MODE = "module"; _log("yt-dlp: using Python module"); return True
+        # 2) Standalone exe already in the app folder / on PATH?
+        for cand in (YTDLP_EXE, shutil.which(YTDLP_EXE_NAME), shutil.which("yt-dlp")):
+            if cand and _exe_works(cand):
+                YTDLP_MODE, YTDLP_EXE_PATH = "exe", cand
+                _log(f"yt-dlp: using standalone {cand}"); return True
+        # 3) pip, several ways (pythonw sibling, --user, plain, ensurepip, pip on PATH)
+        pip_cmds = []
+        for py in _python_candidates():
+            pip_cmds.append([py, "-m", "pip", "install", "--user", "-U", "yt-dlp"])
+            pip_cmds.append([py, "-m", "pip", "install", "-U", "yt-dlp"])
+        for pip in ("pip", "pip3"):
+            p = shutil.which(pip)
+            if p:
+                pip_cmds.append([p, "install", "--user", "-U", "yt-dlp"])
+        seen = set()
+        for cmd in pip_cmds:
+            key = tuple(cmd)
+            if key in seen:
+                continue
+            seen.add(key)
+            rc, out = _run_capture(cmd)
+            if _import_ytdlp():
+                YTDLP_MODE = "module"; _log("yt-dlp: pip install OK"); return True
+            errors.append(f"{' '.join(cmd)}\n{out[-600:]}")
+            # pip itself missing? bootstrap it once, then retry --user install
+            if "No module named pip" in out:
+                py = cmd[0]
+                _run_capture([py, "-m", "ensurepip", "--upgrade"])
+                _run_capture([py, "-m", "pip", "install", "--user", "-U", "pip"])
+                rc, out = _run_capture([py, "-m", "pip", "install", "--user", "-U", "yt-dlp"])
+                if _import_ytdlp():
+                    YTDLP_MODE = "module"; _log("yt-dlp: OK after ensurepip"); return True
+                errors.append(f"after ensurepip:\n{out[-600:]}")
+        # 4) No pip route worked: official standalone exe into the app folder
+        if _download_ytdlp_exe():
+            YTDLP_MODE, YTDLP_EXE_PATH = "exe", YTDLP_EXE
+            return True
+        errors.append("Standalone yt-dlp.exe download also failed (see log).")
+        YTDLP_LAST_ERROR = "\n\n".join(errors)[-1800:]
+        _log("yt-dlp: ALL routes failed")
+        return False
+
+def ytdlp_error_text():
+    return ("yt-dlp could not be installed automatically.\n\n"
+            f"Real error (full log: {LOG_FILE}):\n{YTDLP_LAST_ERROR or 'see log file'}\n\n"
+            "Manual fix: open Command Prompt and run:\n"
+            "    python -m pip install --user -U yt-dlp\n"
+            "or download yt-dlp.exe from github.com/yt-dlp/yt-dlp/releases "
+            "and put it in this app's folder, then restart the app.")
+
+def ytdlp_info(url):
+    """Video info dict via module or standalone exe (-J JSON)."""
+    if not ensure_ytdlp():
+        raise RuntimeError(ytdlp_error_text())
+    if YTDLP_MODE == "module":
+        import yt_dlp
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as y:
+            return y.extract_info(url, download=False)
+    rc, out = _run_capture([YTDLP_EXE_PATH, "-J", "--no-playlist", "--no-warnings", url],
+                           timeout=180)
+    if rc != 0:
+        raise RuntimeError(out[-1200:] or "yt-dlp info failed")
+    return json.loads(out[out.index("{"):])
 
 def speak(text):
     def run():
@@ -71,6 +235,7 @@ class App(tk.Tk):
         self._placed = []          # (widget, x, y, w, h, base_font_size)
         self._layout_size = (0, 0)
         self.paused = self.cancelled = self.downloading = False
+        self._proc = None
         self.pct = 0.0; self.speed = 0; self.eta = None; self.done_b = self.total_b = 0
         self.thread_pct = [0.0]*8; self.thumb_img = None; self.info = {}
         self.video_h = tk.IntVar(value=2160); self.audio_k = tk.StringVar(value="320")
@@ -344,12 +509,8 @@ class App(tk.Tk):
         threading.Thread(target=self._fetch, args=(url,), daemon=True).start()
 
     def _fetch(self, url):
-        if not ensure_ytdlp():
-            self.after(0, lambda: messagebox.showerror(APP, "yt-dlp install failed. Run: pip install yt-dlp")); return
-        import yt_dlp
         try:
-            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as y:
-                info = y.extract_info(url, download=False)
+            info = ytdlp_info(url)
             fmts = info.get("formats", [])
             codec = "AV1 / VP9"
             for f in fmts:
@@ -389,43 +550,106 @@ class App(tk.Tk):
         speak("Downloading started"); messagebox.showinfo(APP, "Downloading started")
         threading.Thread(target=self._download, args=(url, kind), daemon=True).start()
 
+    def _download_exe(self, url, kind, save):
+        """Download via standalone yt-dlp.exe, parsing --newline progress."""
+        tmpl = os.path.join(save, "%(title)s.%(ext)s")
+        args = [YTDLP_EXE_PATH, "--no-playlist", "--continue", "--newline",
+                "--progress", "-o", tmpl]
+        if kind == "mp3":
+            args += ["-x", "--audio-format", "mp3",
+                     "--audio-quality", f"{self.audio_k.get()}K"]
+        else:
+            h = self.video_h.get()
+            args += ["-f", f"bestvideo[height<={h}]+bestaudio/best[height<={h}]",
+                     "--merge-output-format", "mp4"]
+        args.append(url)
+        _log("$ " + " ".join(args))
+        self._proc = subprocess.Popen(args, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True,
+                                      errors="replace", creationflags=_no_window())
+        tail = []
+        pat = re.compile(r"\[download\]\s+([\d.]+)% of ~?\s*([\d.]+)(KiB|MiB|GiB|B)"
+                         r"(?: at\s+([\d.]+)(KiB|MiB|GiB|B)/s)?(?: ETA ([\d:]+))?")
+        mult = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
+        for line in self._proc.stdout:
+            tail.append(line.rstrip()); tail = tail[-30:]
+            if self.cancelled:
+                self._proc.terminate(); break
+            m = pat.search(line)
+            if m:
+                self.pct = float(m.group(1))
+                self.total_b = float(m.group(2)) * mult[m.group(3)]
+                self.done_b = self.total_b * self.pct / 100
+                if m.group(4):
+                    self.speed = float(m.group(4)) * mult[m.group(5)]
+                if m.group(6):
+                    parts = [int(x) for x in m.group(6).split(":")]
+                    self.eta = sum(v * 60 ** i for i, v in enumerate(reversed(parts)))
+                self.after(0, self.draw_hud)
+        rc = self._proc.wait()
+        self._proc = None
+        if self.cancelled:
+            raise Exception("Cancelled")
+        if rc != 0:
+            raise RuntimeError("\n".join(tail[-8:]) or f"yt-dlp exited {rc}")
+
     def _download(self, url, kind):
         try:
-            if not ensure_ytdlp(): raise RuntimeError("yt-dlp missing: pip install yt-dlp")
-            import yt_dlp
+            if not ensure_ytdlp():
+                raise RuntimeError(ytdlp_error_text())
             save = getattr(self, "save_path", os.path.join(os.path.expanduser("~"), "Downloads"))
             os.makedirs(save, exist_ok=True)
-            if kind == "mp3":
-                opts = {"format": "bestaudio/best",
-                        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
-                                            "preferredquality": self.audio_k.get()}]}
+            if YTDLP_MODE == "exe":
+                self._download_exe(url, kind, save)
             else:
-                h = self.video_h.get()
-                opts = {"format": f"bestvideo[height<={h}]+bestaudio/best[height<={h}]",
-                        "merge_output_format": "mp4"}
-            opts.update({"outtmpl": os.path.join(save, "%(title)s.%(ext)s"),
-                         "progress_hooks": [self.hook], "noplaylist": True, "continuedl": True})
-            with yt_dlp.YoutubeDL(opts) as y: y.download([url])
+                import yt_dlp
+                if kind == "mp3":
+                    opts = {"format": "bestaudio/best",
+                            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                                                "preferredquality": self.audio_k.get()}]}
+                else:
+                    h = self.video_h.get()
+                    opts = {"format": f"bestvideo[height<={h}]+bestaudio/best[height<={h}]",
+                            "merge_output_format": "mp4"}
+                opts.update({"outtmpl": os.path.join(save, "%(title)s.%(ext)s"),
+                             "progress_hooks": [self.hook], "noplaylist": True, "continuedl": True})
+                with yt_dlp.YoutubeDL(opts) as y: y.download([url])
             if self.cancelled: raise Exception("Cancelled")
             self.pct = 100; self.thread_pct = [100]*8; self.after(0, self.draw_hud)
             speak("Downloading completed")
             self.after(0, lambda: messagebox.showinfo(APP, "Completed"))
         except Exception as e:
             speak("Download failed")
-            self.after(0, lambda: messagebox.showerror(APP, f"Download failed: {e}"))
+            self.after(0, lambda e=e: messagebox.showerror(APP, f"Download failed: {e}"))
         finally:
             self.downloading = False
+            self._proc = None
 
     def pause_toggle(self):
         self.paused = not self.paused
+        proc = getattr(self, "_proc", None)
+        if proc and proc.poll() is None and sys.platform.startswith("win"):
+            try:  # suspend/resume the standalone yt-dlp.exe process
+                import ctypes
+                handle = ctypes.windll.kernel32.OpenProcess(0x0800, False, proc.pid)
+                if handle:
+                    fn = ctypes.windll.ntdll.NtSuspendProcess if self.paused \
+                        else ctypes.windll.ntdll.NtResumeProcess
+                    fn(handle); ctypes.windll.kernel32.CloseHandle(handle)
+            except Exception:
+                pass
 
 if __name__ == "__main__":
-    if len(sys.argv) > 2 and sys.argv[1] == "--info":
-        ensure_ytdlp(); import yt_dlp
-        with yt_dlp.YoutubeDL({"quiet": True}) as y:
-            i = y.extract_info(sys.argv[2], download=False)
-            print(i.get("title"), i.get("duration"),
-                  sorted({f.get("height") for f in i.get("formats", []) if f.get("height")}, reverse=True),
-                  "thumb:", bool(i.get("thumbnail")))
+    if len(sys.argv) > 1 and sys.argv[1] == "--check-ytdlp":
+        ok = ensure_ytdlp()
+        print("yt-dlp ok:", ok, "mode:", YTDLP_MODE, "exe:", YTDLP_EXE_PATH)
+        if not ok:
+            print(ytdlp_error_text())
+        sys.exit(0 if ok else 1)
+    elif len(sys.argv) > 2 and sys.argv[1] == "--info":
+        i = ytdlp_info(sys.argv[2])
+        print(i.get("title"), i.get("duration"),
+              sorted({f.get("height") for f in i.get("formats", []) if f.get("height")}, reverse=True),
+              "thumb:", bool(i.get("thumbnail")))
     else:
         App().mainloop()
