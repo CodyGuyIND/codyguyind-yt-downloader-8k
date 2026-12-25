@@ -294,6 +294,72 @@ def ytdlp_info(url, cookies=None):
     raise RuntimeError(f"yt-dlp resolve failed.\n\n{detail}\n\nFull log: {LOG_FILE}"
                        + resolve_hint(detail))
 
+# ---------- codec / container planning (Windows playback compatibility) ----------
+# YouTube serves AV1/VP9 as "best" at high quality, and Windows' built-in
+# player cannot play AV1 without the AV1 Video Extension from Microsoft Store.
+# So: prefer H.264 (avc1) + AAC (mp4a) in MP4 - plays everywhere. H.264 on
+# YouTube tops out at 1080p; 1440p/4K/8K exist only as VP9/AV1, so those
+# fall back to VP9 (preferred over AV1) / AV1 in MKV with a clear warning.
+def _codec_family(vcodec):
+    vc = (vcodec or "").lower()
+    if vc.startswith("avc1") or vc.startswith("h264"): return "avc1"
+    if vc.startswith("vp9") or vc.startswith("vp09"): return "vp9"
+    if vc.startswith("av01"): return "av01"
+    return vc.split(".")[0] if vc and vc != "none" else ""
+
+CODEC_LABEL = {"avc1": "H.264", "vp9": "VP9", "av01": "AV1"}
+
+def video_format_selector(height, family="avc1"):
+    """yt-dlp -f chain locked to one codec family (no silent AV1 surprise)."""
+    h = int(height)
+    if family == "avc1":
+        return (f"bestvideo[height<={h}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
+                f"bestvideo[height<={h}][vcodec^=avc1]+bestaudio/"
+                f"best[height<={h}][vcodec^=avc1][acodec^=mp4a]/"
+                f"best[height<={h}][vcodec^=avc1]")
+    if family == "vp9":
+        # YouTube VP9 formats report vcodec as both "vp09..." (higher
+        # bitrate, preferred) and plain "vp9"
+        return (f"bestvideo[height<={h}][vcodec^=vp09]+bestaudio/"
+                f"bestvideo[height<={h}][vcodec^=vp9]+bestaudio/"
+                f"best[height<={h}][vcodec^=vp09]/best[height<={h}][vcodec^=vp9]")
+    return (f"bestvideo[height<={h}][vcodec^={family}]+bestaudio/"
+            f"best[height<={h}][vcodec^={family}]")
+
+def plan_video_download(formats, height):
+    """Decide codec+container for the chosen quality from resolved formats.
+
+    H.264 wins whenever it reaches the same height as the best available
+    stream (normal case up to 1080p). Only when the chosen quality exists
+    solely in VP9/AV1 (1440p/4K/8K) do we fall back - VP9 before AV1 -
+    into MKV, flagged with warn=True so the UI can tell the user.
+    With no format info, assume H.264/MP4 (selector still locks to avc1)."""
+    h = int(height)
+    best = {}   # family -> highest height <= h
+    for f in formats or []:
+        fh, fam = f.get("height") or 0, _codec_family(f.get("vcodec"))
+        if fam and fh and fh <= h:
+            best[fam] = max(best.get(fam, 0), fh)
+    if not best:
+        return {"family": "avc1", "codec": "H.264", "container": "mp4", "height": h,
+                "format": video_format_selector(h, "avc1"), "warn": False,
+                "label": "H.264+AAC MP4 (Windows OK)"}
+    top = max(best.values())
+    if best.get("avc1", 0) >= top:
+        fam, container, warn = "avc1", "mp4", False
+    elif best.get("vp9", 0) >= top:
+        fam, container, warn = "vp9", "mkv", True
+    elif "av01" in best:
+        fam, container, warn = "av01", "mkv", True
+    else:  # some other codec only
+        fam, container, warn = max(best, key=best.get), "mkv", True
+    codec = CODEC_LABEL.get(fam, fam.upper())
+    label = (f"{codec}+AAC MP4 (Windows OK)" if not warn else
+             f"{codec} MKV - {top}p me H.264 nahi, VLC se chalega")
+    return {"family": fam, "codec": codec, "container": container,
+            "height": best.get(fam, top), "format": video_format_selector(h, fam),
+            "warn": warn, "label": label}
+
 def speak(text):
     def run():
         try:
@@ -345,7 +411,10 @@ class App(tk.Tk):
         self.resolving = False; self._spin = 0; self._ui_q = queue.Queue()
         self.status_text = 'READY - URL paste karke RESOLVE LINK dabao'
         self.cookies_browser = None  # None | chrome | edge | firefox
-        self.video_h = tk.IntVar(value=2160); self.audio_k = tk.StringVar(value="320")
+        # Default 1080p = highest H.264 quality -> MP4 jo Windows player me
+        # bina AV1 extension ke chalta hai. 1440p/4K/8K = VP9/AV1 MKV + warn.
+        self.video_h = tk.IntVar(value=1080); self.audio_k = tk.StringVar(value="320")
+        self.formats = []; self.plan = plan_video_download([], 1080)
         self.build_ui(); self.layout(); self.draw_hud(); self.tick()
         self.bind("<Configure>", self._on_configure)
         self.bind("<Map>", self._on_map)
@@ -450,7 +519,7 @@ class App(tk.Tk):
         self.resolve_btn = self._reg(self.btn("[ RESOLVE LINK ]", self.fetch), 1035, 108, 190, 38, 11)
         # format radios (real widgets)
         for i, (label, h) in enumerate(VIDEO_Q):
-            r = tk.Radiobutton(self, text=label, variable=self.video_h, value=h, bg="#160a12", fg=TEXT,
+            r = tk.Radiobutton(self, text=label, variable=self.video_h, value=h, command=self._quality_changed, bg="#160a12", fg=TEXT,
                            selectcolor="#3a0d18", activebackground="#160a12", activeforeground=RED2,
                            font=("Consolas", max(7, int(10*self.s)), "bold"), cursor="hand2")
             self._reg(r, 70, 512+i*27, None, None, 10)
@@ -527,16 +596,17 @@ class App(tk.Tk):
         c.create_rectangle(62, 412, 235, 440, outline=GREEN, fill="#06240f", tags="hud")
         c.create_text(148, 426, text="● LIVE SIGNAL: VERIFIED" if self.info else "● LIVE SIGNAL: STANDBY",
                       fill=GREEN, font=("Consolas", max(7, int(9*self.s)), "bold"), tags="hud")
-        codec = self.info.get("codec", "AV1 / VP9")
-        c.create_rectangle(470, 412, 615, 440, outline=MUTED, fill="#07182b", tags="hud")
-        c.create_text(542, 426, text=f"CODEC: {codec}", fill=TEXT, font=("Consolas", max(7, int(9*self.s)), "bold"), tags="hud")
+        codec = f"{self.plan['codec']} {self.plan['container'].upper()}"
+        c.create_rectangle(470, 412, 615, 440, outline=RED if self.plan["warn"] else MUTED, fill="#07182b", tags="hud")
+        c.create_text(542, 426, text=f"CODEC: {codec}", fill=RED2 if self.plan["warn"] else TEXT, font=("Consolas", max(7, int(9*self.s)), "bold"), tags="hud")
         title = (self.info.get("title") or "")[:72]
         if title:
             c.create_text(55, 470, text=title, anchor="w", fill=CYAN2, font=("Consolas", max(7, int(10*self.s)), "bold"), tags="hud")
         # format panels
         self.panel(40, 482, 330, 700, color=RED)
         c.create_text(60, 500, text="🎬 FORMAT: MP4 VIDEO", anchor="w", fill=RED2, font=("Consolas", max(7, int(12*self.s)), "bold"), tags="hud")
-        c.create_text(60, 678, text="CONTAINER: MP4 // AUDIO BOUND", anchor="w", fill=MUTED, font=("Consolas", max(7, int(8*self.s))), tags="hud")
+        c.create_text(60, 678, anchor="w", fill=RED2 if self.plan["warn"] else MUTED, font=("Consolas", max(7, int(8*self.s))), tags="hud",
+                      text=f"CONTAINER: {self.plan['container'].upper()} // {self.plan['label'].upper()}"[:52])
         self.panel(345, 482, 640, 700, color=CYAN)
         c.create_text(365, 500, text="🎵 FORMAT: MP3 AUDIO", anchor="w", fill=CYAN2, font=("Consolas", max(7, int(12*self.s)), "bold"), tags="hud")
         c.create_text(365, 678, text="FORMAT: MP3 // STEREO // 44.1 KHZ", anchor="w", fill=MUTED, font=("Consolas", max(7, int(8*self.s))), tags="hud")
@@ -656,6 +726,17 @@ class App(tk.Tk):
             self.draw_hud()
         self._ui(apply)
 
+    def _quality_changed(self):
+        """Quality badalte hi codec/container plan UI me dikhao."""
+        self.plan = plan_video_download(self.formats, self.video_h.get())
+        self.info["codec"] = self.plan["label"]
+        if self.plan["warn"]:
+            self.status_text = (f"{self.video_h.get()}p: {self.plan['label']} - "
+                                "Windows player ke liye 1080p H.264 MP4 select karo")
+        elif self.formats:
+            self.status_text = f"{self.plan['height']}p {self.plan['label']} - ready"
+        self.draw_hud()
+
     def fetch(self):
         if self.resolving:
             return
@@ -677,13 +758,11 @@ class App(tk.Tk):
         try:
             self._set_status("Resolving... (pehli baar yt-dlp/deno download ho sakta hai, 1-2 min)")
             info = ytdlp_info(url, cookies=self.cookies_browser)
-            fmts = info.get("formats", [])
-            codec = "AV1 / VP9"
-            for f in fmts:
-                vc = (f.get("vcodec") or "").lower()
-                if vc.startswith("av01"): codec = "AV1"; break
-                if vc.startswith("vp9"): codec = "VP9"
-            self.info = {"title": info.get("title", "?"), "duration": info.get("duration") or 0, "codec": codec}
+            self.formats = info.get("formats", [])
+            self.plan = plan_video_download(self.formats, self.video_h.get())
+            self.info = {"title": info.get("title", "?"), "duration": info.get("duration") or 0,
+                         "codec": self.plan["label"]}
+            _log(f"codec plan {self.video_h.get()}p -> {self.plan}")
             thumb = info.get("thumbnail")
             if thumb:
                 try:
@@ -691,11 +770,11 @@ class App(tk.Tk):
                     from PIL import Image, ImageTk
                     im = Image.open(io.BytesIO(data)).convert("RGB"); im.thumbnail((570, 256))
                     self._ui(lambda: (setattr(self, "thumb_img", ImageTk.PhotoImage(im)),
-                                           self._set_status(f"Resolved: {self.info['title'][:60]}", resolving=False)))
+                                           self._set_status(f"Resolved: {self.info['title'][:45]} | {self.plan['label']}", resolving=False)))
                     return
                 except Exception:
                     pass
-            self._set_status(f"Resolved: {self.info['title'][:60]}", resolving=False)
+            self._set_status(f"Resolved: {self.info['title'][:45]} | {self.plan['label']}", resolving=False)
         except Exception as e:
             _log(f"RESOLVE FAILED {url}: {e}")
             self._set_status("Resolve FAILED - popup me asli error + log dekho", resolving=False)
@@ -715,9 +794,32 @@ class App(tk.Tk):
         url = normalize_url(self.url.get().strip())
         if not url: messagebox.showwarning(APP, "Paste a YouTube URL first"); return
         if self.downloading: return
+        if kind == "mp4":
+            self.plan = plan_video_download(self.formats, self.video_h.get())
+            if self.plan["warn"] and self.formats and not messagebox.askyesno(
+                    APP, f"{self.video_h.get()}p par H.264 nahi milta (YouTube par "
+                    f"1440p/4K/8K sirf VP9/AV1 hota hai).\n\n"
+                    f"Ye download {self.plan['codec']} MKV hoga - Windows ke built-in "
+                    f"player me nahi chalega, VLC lagega.\n\n"
+                    f"Windows player ke liye Cancel karke 1080p select karo "
+                    f"(H.264 MP4).\n\nPhir bhi {self.plan['codec']} MKV download karu?"):
+                return
         self.downloading = True; self.paused = self.cancelled = False; self.pct = 0
         speak("Downloading started"); messagebox.showinfo(APP, "Downloading started")
         threading.Thread(target=self._download, args=(url, kind), daemon=True).start()
+
+    def _plan_for_download(self, url):
+        """Fresh formats se codec plan (stale resolve par bharosa nahi)."""
+        try:
+            info = ytdlp_info(url, cookies=self.cookies_browser)
+            self.formats = info.get("formats", [])
+        except Exception as e:
+            _log(f"codec plan fetch failed, purane formats use honge: {e}")
+        self.plan = plan_video_download(self.formats, self.video_h.get())
+        self.info["codec"] = self.plan["label"]
+        _log(f"download codec plan {self.video_h.get()}p -> {self.plan}")
+        self._set_status(f"Downloading {self.plan['height']}p {self.plan['label']}")
+        return self.plan
 
     def _download_exe(self, url, kind, save):
         """Download via standalone yt-dlp.exe, parsing --newline progress."""
@@ -730,9 +832,8 @@ class App(tk.Tk):
             args += ["-x", "--audio-format", "mp3",
                      "--audio-quality", f"{self.audio_k.get()}K"]
         else:
-            h = self.video_h.get()
-            args += ["-f", f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best",
-                     "--merge-output-format", "mp4"]
+            args += ["-f", self.plan["format"],
+                     "--merge-output-format", self.plan["container"]]
         args.append(url)
         _log("$ " + " ".join(args))
         self._proc = subprocess.Popen(args, stdout=subprocess.PIPE,
@@ -770,6 +871,8 @@ class App(tk.Tk):
                 raise RuntimeError(ytdlp_error_text())
             save = getattr(self, "save_path", os.path.join(os.path.expanduser("~"), "Downloads"))
             os.makedirs(save, exist_ok=True)
+            if kind == "mp4":
+                self._plan_for_download(url)
             if YTDLP_MODE == "exe":
                 self._download_exe(url, kind, save)
             else:
@@ -779,9 +882,8 @@ class App(tk.Tk):
                             "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
                                                 "preferredquality": self.audio_k.get()}]}
                 else:
-                    h = self.video_h.get()
-                    opts = {"format": f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best",
-                            "merge_output_format": "mp4"}
+                    opts = {"format": self.plan["format"],
+                            "merge_output_format": self.plan["container"]}
                 opts.update({"outtmpl": os.path.join(save, "%(title)s.%(ext)s"),
                              "progress_hooks": [self.hook], "noplaylist": True, "continuedl": True,
                              **_js_opts()})
@@ -791,7 +893,9 @@ class App(tk.Tk):
             if self.cancelled: raise Exception("Cancelled")
             self.pct = 100; self.thread_pct = [100]*8; self._ui(self.draw_hud)
             speak("Downloading completed")
-            self._ui(lambda: messagebox.showinfo(APP, "Completed"))
+            done = "Completed" + (f"\n{self.plan['label']}" if kind == "mp4" else "")
+            self._set_status(done.replace("\n", " | "))
+            self._ui(lambda done=done: messagebox.showinfo(APP, done))
         except Exception as e:
             speak("Download failed")
             self._ui(lambda e=e: messagebox.showerror(APP, f"Download failed: {e}"))
@@ -826,5 +930,10 @@ if __name__ == "__main__":
         print(i.get("title"), i.get("duration"),
               sorted({f.get("height") for f in i.get("formats", []) if f.get("height")}, reverse=True),
               "thumb:", bool(i.get("thumbnail")))
+        for _label, _h in VIDEO_Q:
+            _p = plan_video_download(i.get("formats", []), _h)
+            print(f"plan {_h}p -> {_p['codec']} {_p['container']} "
+                  f"height={_p['height']} warn={_p['warn']} | {_p['label']}")
+            print(f"  -f {_p['format']}")
     else:
         App().mainloop()

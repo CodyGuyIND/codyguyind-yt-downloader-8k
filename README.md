@@ -42,3 +42,18 @@ Install: `winget install Gyan.FFmpeg` (phir app restart), ya ffmpeg.org se downl
 - **"Sign in to confirm you're not a bot"** aaye to neeche **[ COOKIES: OFF ]** button dabakar CHROME / EDGE / FIREFOX select karo (us browser me YouTube login rakho, browser band karke phir RESOLVE karo).
 - yt-dlp 2026 ko YouTube ke liye JS runtime (deno) chahiye — app khud deno download karke app folder me rakh deta hai agar system me deno/node na ho.
 - Default client block ho to app khud fallback clients (tv/web_safari, android_vr) try karta hai.
+
+## Codec / Windows player (AV1 fix)
+Pehle "best" format AV1 aa jata tha aur Windows player "you need a new codec /
+AV1 Video Extension" bolta tha. Ab app codec-aware hai:
+- **1080p aur neeche (default 1080p): H.264 (avc1) + AAC audio, MP4 container** —
+  Windows ke built-in player me bina koi extension ke chalta hai.
+- **1440p / 4K / 8K:** YouTube par ye quality sirf VP9/AV1 me hoti hai, H.264
+  nahi milta. App VP9 (AV1 se pehle) ko **MKV** me download karta hai aur
+  download se pehle warning popup dikhata hai — ye file VLC me chalegi,
+  Windows player me nahi. Windows player chahiye to 1080p select karo.
+- RESOLVE ke baad thumbnail par **CODEC badge** aur red panel ke neeche
+  container line (jaise `CONTAINER: MP4 // H.264+AAC MP4 (WINDOWS OK)`)
+  selected quality ka codec dikhati hai; quality badalte hi update hoti hai.
+- Purani AV1 file chalani ho to Microsoft Store se free "AV1 Video Extension"
+  install karo, ya file VLC me kholo.
