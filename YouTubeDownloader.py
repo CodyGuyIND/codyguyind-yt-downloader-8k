@@ -3,7 +3,8 @@
 Only download videos you own or have rights to.
 """
 import os, sys, threading, subprocess, time, math, urllib.request, io
-import json, re, shutil, importlib
+import json, re, shutil, importlib, zipfile, queue
+from urllib.parse import urlparse, parse_qs
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
@@ -176,19 +177,122 @@ def ytdlp_error_text():
             "or download yt-dlp.exe from github.com/yt-dlp/yt-dlp/releases "
             "and put it in this app's folder, then restart the app.")
 
-def ytdlp_info(url):
-    """Video info dict via module or standalone exe (-J JSON)."""
+def normalize_url(url):
+    """Strip playlist/radio params (list=RD..., index=) -> single video URL.
+    RESOLVE on a radio-mix link must resolve just that one video."""
+    url = (url or "").strip()
+    try:
+        u = urlparse(url)
+        vid = None
+        if u.hostname and "youtu.be" in u.hostname:
+            vid = u.path.strip("/").split("/")[0]
+        elif u.hostname and "youtube" in u.hostname:
+            q = parse_qs(u.query)
+            if q.get("v"):
+                vid = q["v"][0]
+            else:
+                m = re.search(r"/(?:shorts|live|embed)/([A-Za-z0-9_-]{6,})", u.path)
+                if m: vid = m.group(1)
+        if vid and re.fullmatch(r"[A-Za-z0-9_-]{6,20}", vid):
+            return f"https://www.youtube.com/watch?v={vid}"
+    except Exception:
+        pass
+    return url
+
+# --- JS runtime (yt-dlp 2026 needs deno/node to solve YouTube challenges;
+#     without it formats above 360p go missing / resolve can fail) ---
+DENO_EXE = os.path.join(APP_DIR, "deno.exe" if sys.platform.startswith("win") else "deno")
+_deno_tried = False
+def ensure_js_runtime():
+    """Return (name, path) for deno/node, auto-downloading deno on Windows."""
+    global _deno_tried
+    for name, cand in (("deno", DENO_EXE), ("deno", shutil.which("deno")),
+                       ("node", shutil.which("node")), ("bun", shutil.which("bun"))):
+        if cand and os.path.isfile(cand):
+            return name, cand
+    if _deno_tried or not sys.platform.startswith("win"):
+        return None, None
+    _deno_tried = True
+    url = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+    _log(f"No JS runtime found; downloading deno from {url}")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": APP})
+        data = urllib.request.urlopen(req, timeout=180).read()
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for n in z.namelist():
+                if n.lower().endswith("deno.exe"):
+                    with z.open(n) as src, open(DENO_EXE, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    break
+        if os.path.isfile(DENO_EXE) and os.path.getsize(DENO_EXE) > 1_000_000:
+            _log("deno downloaded OK"); return "deno", DENO_EXE
+    except Exception as e:
+        _log(f"deno download failed: {e!r}")
+    return None, None
+
+def _js_cli_args():
+    name, path = ensure_js_runtime()
+    return ["--js-runtimes", f"{name}:{path}"] if name else []
+
+def _js_opts():
+    name, path = ensure_js_runtime()
+    return {"js_runtimes": {name: {"path": path}}} if name else {}
+
+def resolve_hint(err):
+    e = str(err).lower()
+    if "sign in to confirm" in e or "not a bot" in e or "login required" in e:
+        return ("\n\nYouTube bot/sign-in check hai. Neeche COOKIES button se "
+                "CHROME / EDGE / FIREFOX select karke phir RESOLVE karo "
+                "(us browser me YouTube login hona chahiye, browser band rakho).")
+    if "javascript runtime" in e or "js runtime" in e or "ejs" in e:
+        return "\n\nJS runtime (deno) missing hai - app auto-download try karta hai; internet check karke retry karo."
+    if "certificate" in e or "ssl" in e:
+        return "\n\nSSL/certificate error - antivirus/VPN/proxy check karo, date-time sahi rakho."
+    if "private" in e or "unavailable" in e or "removed" in e:
+        return "\n\nVideo private/unavailable ho sakta hai - browser me link khol ke check karo."
+    if "age" in e:
+        return "\n\nAge-restricted video - COOKIES button se logged-in browser select karo."
+    return ""
+
+# player_client fallbacks if the default client is blocked
+_CLIENT_ATTEMPTS = [None, "tv,web_safari", "android_vr,web"]
+
+def ytdlp_info(url, cookies=None):
+    """Video info dict via module or standalone exe (-J JSON).
+    Tries default client, then fallback clients; full stderr in log + error."""
+    url = normalize_url(url)
     if not ensure_ytdlp():
         raise RuntimeError(ytdlp_error_text())
-    if YTDLP_MODE == "module":
-        import yt_dlp
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as y:
-            return y.extract_info(url, download=False)
-    rc, out = _run_capture([YTDLP_EXE_PATH, "-J", "--no-playlist", "--no-warnings", url],
-                           timeout=180)
-    if rc != 0:
-        raise RuntimeError(out[-1200:] or "yt-dlp info failed")
-    return json.loads(out[out.index("{"):])
+    errors = []
+    for clients in _CLIENT_ATTEMPTS:
+        try:
+            if YTDLP_MODE == "module":
+                import yt_dlp
+                opts = {"quiet": True, "no_warnings": False, "noplaylist": True,
+                        "socket_timeout": 30, "retries": 2, **_js_opts()}
+                if cookies:
+                    opts["cookiesfrombrowser"] = (cookies,)
+                if clients:
+                    opts["extractor_args"] = {"youtube": {"player_client": clients.split(",")}}
+                with yt_dlp.YoutubeDL(opts) as y:
+                    return y.extract_info(url, download=False)
+            args = [YTDLP_EXE_PATH, "-J", "--no-playlist", "--no-warnings",
+                    "--socket-timeout", "30", "--retries", "2"] + _js_cli_args()
+            if cookies:
+                args += ["--cookies-from-browser", cookies]
+            if clients:
+                args += ["--extractor-args", f"youtube:player_client={clients}"]
+            args.append(url)
+            rc, out = _run_capture(args, timeout=180)
+            if rc == 0 and "{" in out:
+                return json.loads(out[out.index("{"):])
+            errors.append(out[-900:] or f"yt-dlp exited {rc}")
+        except Exception as e:
+            errors.append(str(e)[-900:])
+        _log(f"resolve attempt clients={clients} failed: {errors[-1][-300:]}")
+    detail = errors[-1] if errors else "unknown error"
+    raise RuntimeError(f"yt-dlp resolve failed.\n\n{detail}\n\nFull log: {LOG_FILE}"
+                       + resolve_hint(detail))
 
 def speak(text):
     def run():
@@ -238,6 +342,9 @@ class App(tk.Tk):
         self._proc = None
         self.pct = 0.0; self.speed = 0; self.eta = None; self.done_b = self.total_b = 0
         self.thread_pct = [0.0]*8; self.thumb_img = None; self.info = {}
+        self.resolving = False; self._spin = 0; self._ui_q = queue.Queue()
+        self.status_text = 'READY - URL paste karke RESOLVE LINK dabao'
+        self.cookies_browser = None  # None | chrome | edge | firefox
         self.video_h = tk.IntVar(value=2160); self.audio_k = tk.StringVar(value="320")
         self.build_ui(); self.layout(); self.draw_hud(); self.tick()
         self.bind("<Configure>", self._on_configure)
@@ -340,7 +447,7 @@ class App(tk.Tk):
                             font=("Consolas", max(7, int(12*self.s))), relief="solid", bd=1)
         self._reg(self.url, 55, 108, 830, 38, 12)
         self._reg(self.btn("[ PASTE ]", self.paste), 900, 108, 120, 38, 11)
-        self._reg(self.btn("[ RESOLVE LINK ]", self.fetch), 1035, 108, 190, 38, 11)
+        self.resolve_btn = self._reg(self.btn("[ RESOLVE LINK ]", self.fetch), 1035, 108, 190, 38, 11)
         # format radios (real widgets)
         for i, (label, h) in enumerate(VIDEO_Q):
             r = tk.Radiobutton(self, text=label, variable=self.video_h, value=h, bg="#160a12", fg=TEXT,
@@ -353,10 +460,12 @@ class App(tk.Tk):
                            font=("Consolas", max(7, int(10*self.s)), "bold"), cursor="hand2")
             self._reg(r, 360, 512+i*27, None, None, 10)
         # Bottom action buttons: always inside the window (scaled layout below)
-        self._reg(self.btn("[ DOWNLOAD MP4 ]", lambda: self.start("mp4"), fg="#fff", bg="#5c0f1e", size=12), 500, 712, 220, 48, 12)
-        self._reg(self.btn("[ DOWNLOAD MP3 ]", lambda: self.start("mp3"), fg="#fff", bg="#0d3a52", size=12), 735, 712, 220, 48, 12)
-        self._reg(self.btn("[ PAUSE ]", self.pause_toggle), 970, 712, 120, 48, 11)
-        self._reg(self.btn("[ OPEN FOLDER ]", self.open_folder), 1105, 712, 150, 48, 11)
+        self.cookies_btn = self._reg(self.btn("[ COOKIES: OFF ]", self.cycle_cookies), 40, 706, 210, 44, 11)
+        self._reg(self.btn("[ OPEN LOG ]", self.open_log), 265, 706, 150, 44, 11)
+        self._reg(self.btn("[ DOWNLOAD MP4 ]", lambda: self.start("mp4"), fg="#fff", bg="#5c0f1e", size=12), 500, 706, 220, 44, 12)
+        self._reg(self.btn("[ DOWNLOAD MP3 ]", lambda: self.start("mp3"), fg="#fff", bg="#0d3a52", size=12), 735, 706, 220, 44, 12)
+        self._reg(self.btn("[ PAUSE ]", self.pause_toggle), 970, 706, 120, 44, 11)
+        self._reg(self.btn("[ OPEN FOLDER ]", self.open_folder), 1105, 706, 150, 44, 11)
         self.bind("<Return>", lambda e: self.fetch())
 
     def _on_configure(self, event):
@@ -452,6 +561,11 @@ class App(tk.Tk):
             c.create_rectangle(x+16, y, x+128, y+14, outline="#16405c", fill="#0a2038", tags="hud")
             w = 112 * min(100, self.thread_pct[i]) / 100
             if w > 0: c.create_rectangle(x+16, y, x+16+w, y+14, outline="", fill=CYAN, tags="hud")
+        # live status (RESOLVE click par turant dikhta hai)
+        spin = "◐◓◑◒"[self._spin % 4] + " " if self.resolving else ""
+        c.create_text(40, 764, anchor="w", fill=CYAN2 if self.resolving else GREEN,
+                      font=("Consolas", max(7, int(11*self.s)), "bold"), tags="hud",
+                      text=(spin + self.status_text)[:110])
         # status bar
         save = getattr(self, "save_path", os.path.join(os.path.expanduser("~"), "Downloads"))
         c.create_text(40, 782, anchor="w", fill=MUTED, font=("Consolas", max(7, int(9*self.s))), tags="hud",
@@ -480,12 +594,23 @@ class App(tk.Tk):
         c.create_text(cx, cy+42, text=f"SPEED: {fmt_bytes(self.speed)}/s", fill=MUTED, font=("Consolas", max(7, int(11*self.s))), tags="hud")
         c.create_text(cx, cy+64, text=f"ETA: {fmt_eta(self.eta)}", fill=MUTED, font=("Consolas", max(7, int(11*self.s))), tags="hud")
 
+    def _ui(self, fn):
+        """Queue UI work from worker threads; tick() runs it on main thread."""
+        self._ui_q.put(fn)
+
     def tick(self):
+        while True:
+            try: fn = self._ui_q.get_nowait()
+            except queue.Empty: break
+            try: fn()
+            except Exception as e: _log(f"UI queue error: {e!r}")
+        if self.resolving:
+            self._spin += 1; self.draw_hud()
         if self.downloading and not self.paused:
             for i in range(8):
                 self.thread_pct[i] = max(0, min(100, self.pct + ((i*13) % 17) - 8))
             self.draw_hud()
-        self.after(400, self.tick)
+        self.after(250, self.tick)
 
     # ---------- actions ----------
     def paste(self):
@@ -503,14 +628,55 @@ class App(tk.Tk):
             os.makedirs(p, exist_ok=True)
             if sys.platform.startswith("win"): os.startfile(p)  # noqa
 
+    def cycle_cookies(self):
+        order = [None, "chrome", "edge", "firefox"]
+        self.cookies_browser = order[(order.index(self.cookies_browser) + 1) % len(order)]
+        label = (self.cookies_browser or "off").upper()
+        self.cookies_btn.configure(text=f"[ COOKIES: {label} ]")
+        self.status_text = (f"Cookies: {label}" + (" - us browser me YouTube login rakho, browser band karo"
+                            if self.cookies_browser else ""))
+        self.draw_hud()
+
+    def open_log(self):
+        try:
+            if not os.path.exists(LOG_FILE):
+                open(LOG_FILE, "a").close()
+            if sys.platform.startswith("win"): os.startfile(LOG_FILE)  # noqa
+        except Exception as e:
+            messagebox.showerror(APP, f"Log open failed: {e}\n{LOG_FILE}")
+
+    def _set_status(self, text, resolving=None):
+        def apply():
+            self.status_text = text
+            if resolving is not None:
+                self.resolving = resolving
+                self.resolve_btn.configure(
+                    state="disabled" if resolving else "normal",
+                    text="[ RESOLVING... ]" if resolving else "[ RESOLVE LINK ]")
+            self.draw_hud()
+        self._ui(apply)
+
     def fetch(self):
-        url = self.url.get().strip()
-        if not url: messagebox.showwarning(APP, "Paste a YouTube URL first"); return
+        if self.resolving:
+            return
+        raw = self.url.get().strip()
+        if not raw:
+            messagebox.showwarning(APP, "Paste a YouTube URL first"); return
+        url = normalize_url(raw)   # list=RD.../index= strip -> single video
+        if url != raw:
+            self.url.delete(0, "end"); self.url.insert(0, url)
+        # Turant feedback: pehle click par kuch dikhta hi nahi tha (thread
+        # background me yt-dlp install/resolve karta rehta tha).
+        self.resolving = True; self._spin = 0
+        self.status_text = "Resolving... yt-dlp check + video info load ho raha hai"
+        self.resolve_btn.configure(state="disabled", text="[ RESOLVING... ]")
+        self.draw_hud(); self.update_idletasks()
         threading.Thread(target=self._fetch, args=(url,), daemon=True).start()
 
     def _fetch(self, url):
         try:
-            info = ytdlp_info(url)
+            self._set_status("Resolving... (pehli baar yt-dlp/deno download ho sakta hai, 1-2 min)")
+            info = ytdlp_info(url, cookies=self.cookies_browser)
             fmts = info.get("formats", [])
             codec = "AV1 / VP9"
             for f in fmts:
@@ -524,13 +690,16 @@ class App(tk.Tk):
                     data = urllib.request.urlopen(thumb, timeout=10).read()
                     from PIL import Image, ImageTk
                     im = Image.open(io.BytesIO(data)).convert("RGB"); im.thumbnail((570, 256))
-                    self.after(0, lambda: (setattr(self, "thumb_img", ImageTk.PhotoImage(im)), self.draw_hud()))
+                    self._ui(lambda: (setattr(self, "thumb_img", ImageTk.PhotoImage(im)),
+                                           self._set_status(f"Resolved: {self.info['title'][:60]}", resolving=False)))
                     return
                 except Exception:
                     pass
-            self.after(0, self.draw_hud)
+            self._set_status(f"Resolved: {self.info['title'][:60]}", resolving=False)
         except Exception as e:
-            self.after(0, lambda: messagebox.showerror(APP, f"Resolve failed: {e}"))
+            _log(f"RESOLVE FAILED {url}: {e}")
+            self._set_status("Resolve FAILED - popup me asli error + log dekho", resolving=False)
+            self._ui(lambda e=e: messagebox.showerror(APP, f"Resolve failed:\n\n{e}"))
 
     def hook(self, d):
         if self.cancelled: raise Exception("Cancelled by user")
@@ -540,10 +709,10 @@ class App(tk.Tk):
             self.done_b = d.get("downloaded_bytes", 0)
             self.pct = (self.done_b/self.total_b*100) if self.total_b else 0
             self.speed = d.get("speed") or 0; self.eta = d.get("eta")
-            self.after(0, self.draw_hud)
+            self._ui(self.draw_hud)
 
     def start(self, kind):
-        url = self.url.get().strip()
+        url = normalize_url(self.url.get().strip())
         if not url: messagebox.showwarning(APP, "Paste a YouTube URL first"); return
         if self.downloading: return
         self.downloading = True; self.paused = self.cancelled = False; self.pct = 0
@@ -554,13 +723,15 @@ class App(tk.Tk):
         """Download via standalone yt-dlp.exe, parsing --newline progress."""
         tmpl = os.path.join(save, "%(title)s.%(ext)s")
         args = [YTDLP_EXE_PATH, "--no-playlist", "--continue", "--newline",
-                "--progress", "-o", tmpl]
+                "--progress", "-o", tmpl] + _js_cli_args()
+        if self.cookies_browser:
+            args += ["--cookies-from-browser", self.cookies_browser]
         if kind == "mp3":
             args += ["-x", "--audio-format", "mp3",
                      "--audio-quality", f"{self.audio_k.get()}K"]
         else:
             h = self.video_h.get()
-            args += ["-f", f"bestvideo[height<={h}]+bestaudio/best[height<={h}]",
+            args += ["-f", f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best",
                      "--merge-output-format", "mp4"]
         args.append(url)
         _log("$ " + " ".join(args))
@@ -585,7 +756,7 @@ class App(tk.Tk):
                 if m.group(6):
                     parts = [int(x) for x in m.group(6).split(":")]
                     self.eta = sum(v * 60 ** i for i, v in enumerate(reversed(parts)))
-                self.after(0, self.draw_hud)
+                self._ui(self.draw_hud)
         rc = self._proc.wait()
         self._proc = None
         if self.cancelled:
@@ -609,18 +780,21 @@ class App(tk.Tk):
                                                 "preferredquality": self.audio_k.get()}]}
                 else:
                     h = self.video_h.get()
-                    opts = {"format": f"bestvideo[height<={h}]+bestaudio/best[height<={h}]",
+                    opts = {"format": f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best",
                             "merge_output_format": "mp4"}
                 opts.update({"outtmpl": os.path.join(save, "%(title)s.%(ext)s"),
-                             "progress_hooks": [self.hook], "noplaylist": True, "continuedl": True})
+                             "progress_hooks": [self.hook], "noplaylist": True, "continuedl": True,
+                             **_js_opts()})
+                if self.cookies_browser:
+                    opts["cookiesfrombrowser"] = (self.cookies_browser,)
                 with yt_dlp.YoutubeDL(opts) as y: y.download([url])
             if self.cancelled: raise Exception("Cancelled")
-            self.pct = 100; self.thread_pct = [100]*8; self.after(0, self.draw_hud)
+            self.pct = 100; self.thread_pct = [100]*8; self._ui(self.draw_hud)
             speak("Downloading completed")
-            self.after(0, lambda: messagebox.showinfo(APP, "Completed"))
+            self._ui(lambda: messagebox.showinfo(APP, "Completed"))
         except Exception as e:
             speak("Download failed")
-            self.after(0, lambda e=e: messagebox.showerror(APP, f"Download failed: {e}"))
+            self._ui(lambda e=e: messagebox.showerror(APP, f"Download failed: {e}"))
         finally:
             self.downloading = False
             self._proc = None
@@ -647,7 +821,8 @@ if __name__ == "__main__":
             print(ytdlp_error_text())
         sys.exit(0 if ok else 1)
     elif len(sys.argv) > 2 and sys.argv[1] == "--info":
-        i = ytdlp_info(sys.argv[2])
+        i = ytdlp_info(sys.argv[2], cookies=sys.argv[3] if len(sys.argv) > 3 else None)
+        print("normalized:", normalize_url(sys.argv[2]))
         print(i.get("title"), i.get("duration"),
               sorted({f.get("height") for f in i.get("formats", []) if f.get("height")}, reverse=True),
               "thumb:", bool(i.get("thumbnail")))

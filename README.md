@@ -34,3 +34,11 @@ Check karne ke liye: `python YouTubeDownloader.py --check-ytdlp`
 
 **ffmpeg:** 1080p+ video+audio merge aur MP3 conversion ke liye ffmpeg chahiye.
 Install: `winget install Gyan.FFmpeg` (phir app restart), ya ffmpeg.org se download karke PATH me add karo. `.bat` launcher ffmpeg na mile to ye note dikhata hai.
+
+## RESOLVE LINK fix (no action / failed)
+- Click karte hi button **[ RESOLVING... ]** ho jata hai, neeche spinner + status line chalti hai. Pehli baar yt-dlp/deno download ho sakta hai (1-2 min) — wait karo.
+- Playlist/radio link (`list=RD...&index=6`) auto single-video URL me badal jata hai, sirf wahi video resolve hota hai.
+- Fail ho to popup me **asli yt-dlp error** + fix hint dikhta hai; poora log **[ OPEN LOG ]** button se khulta hai (`yt-dlp-install.log`).
+- **"Sign in to confirm you're not a bot"** aaye to neeche **[ COOKIES: OFF ]** button dabakar CHROME / EDGE / FIREFOX select karo (us browser me YouTube login rakho, browser band karke phir RESOLVE karo).
+- yt-dlp 2026 ko YouTube ke liye JS runtime (deno) chahiye — app khud deno download karke app folder me rakh deta hai agar system me deno/node na ho.
+- Default client block ho to app khud fallback clients (tv/web_safari, android_vr) try karta hai.
